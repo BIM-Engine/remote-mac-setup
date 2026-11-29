@@ -47,13 +47,14 @@ func portOpen(_ port: Int) -> Bool {
 
 enum CheckState {
     case pass, warn, progress, fail, unknown
-    var emoji: String {
+    /// Plain-text tag for the copied report.
+    var label: String {
         switch self {
-        case .pass: "✅"
-        case .warn: "⚠️"
-        case .progress: "⏳"
-        case .fail: "❌"
-        case .unknown: "…"
+        case .pass: "[ok]  "
+        case .warn: "[warn]"
+        case .progress: "[wait]"
+        case .fail: "[todo]"
+        case .unknown: "[?]   "
         }
     }
     /// Warnings (Wi-Fi only) are reported but do not block "All Done".
@@ -77,11 +78,11 @@ enum CheckID: Int, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .ethernet: "Wired Ethernet"
-        case .fileVault: "FileVault is off"
-        case .ssh: "Remote Login (SSH)"
-        case .screenSharing: "Remote Management"
-        case .power: "Never sleep, restart after power loss"
+        case .ethernet: "Connected by Ethernet cable"
+        case .fileVault: "FileVault turned off"
+        case .ssh: "Remote Login turned on"
+        case .screenSharing: "Remote Management turned on"
+        case .power: "Never sleeps, restarts after a power cut"
         case .tailscale: "Tailscale connected"
         }
     }
@@ -105,10 +106,10 @@ enum CheckID: Int, CaseIterable, Identifiable {
                       button: "Open Sharing",
                       hint: "Turn on “Remote Management”, tick every box in the window that appears, click OK.")
         case .power:
-            .admin(button: "Fix",
-                   hint: "Click Fix and enter your Mac password.")
+            .admin(button: "Apply",
+                   hint: "Click Apply and enter your Mac password. Nothing else to do.")
         case .tailscale:
-            .tailscale(hint: "Paste the key from the team (starts with tskey-auth-), click Install & Connect, enter your Mac password.")
+            .tailscale(hint: "Paste the key the team sent you (it starts with tskey-auth-), click Connect, enter your Mac password.")
         }
     }
 }
@@ -186,10 +187,10 @@ enum Probe {
         for p in ports where p.name.contains("Wi-Fi") {
             if let ip = activeIPv4(p.device) {
                 return (CheckResult(state: .warn,
-                                    detail: "Wi-Fi only (\(ip)). Works, but a cable is more reliable."), ip)
+                                    detail: "Wi-Fi only (\(ip))"), ip)
             }
         }
-        return (CheckResult(state: .fail, detail: "No network connection."), "")
+        return (CheckResult(state: .fail, detail: "Not connected to any network"), "")
     }
 
     static func fileVault() -> CheckResult {
@@ -198,24 +199,24 @@ enum Probe {
             let pct = out.range(of: #"Percent completed = [\d.]+"#, options: .regularExpression)
                 .map { String(out[$0]).replacingOccurrences(of: "Percent completed = ", with: "") }
             return CheckResult(state: .progress,
-                               detail: "Turning off… \(pct.map { "\($0)% done. " } ?? "")Keep the Mac on.")
+                               detail: "Turning off\(pct.map { ", \($0)% done" } ?? "")")
         }
         if out.contains("Deferred") || out.contains("will be enabled") {
-            return CheckResult(state: .fail, detail: "FileVault is set to turn on at next restart.")
+            return CheckResult(state: .fail, detail: "Set to turn on at the next restart")
         }
         if out.contains("FileVault is Off") { return CheckResult(state: .pass, detail: "Off") }
-        if out.contains("FileVault is On") { return CheckResult(state: .fail, detail: "FileVault is on.") }
+        if out.contains("FileVault is On") { return CheckResult(state: .fail, detail: "On") }
         return CheckResult(state: .unknown, detail: out.trimmed.isEmpty ? "Could not read status." : out.trimmed)
     }
 
     static func ssh() -> CheckResult {
         portOpen(22) ? CheckResult(state: .pass, detail: "On (port 22)")
-                     : CheckResult(state: .fail, detail: "Remote Login is off.")
+                     : CheckResult(state: .fail, detail: "Off")
     }
 
     static func screenSharing() -> CheckResult {
         guard portOpen(5900) else {
-            return CheckResult(state: .fail, detail: "Remote Management is off.")
+            return CheckResult(state: .fail, detail: "Off")
         }
         let ard = sh("/usr/bin/pgrep", ["-x", "ARDAgent"]).status == 0
         return CheckResult(state: .pass,
@@ -234,19 +235,19 @@ enum Probe {
             .map { "\($0.0)=\(values[$0.0] ?? "missing")" }
         return wrong.isEmpty
             ? CheckResult(state: .pass, detail: "sleep 0 · disksleep 0 · autorestart 1")
-            : CheckResult(state: .fail, detail: "Needs fixing: " + wrong.joined(separator: ", "))
+            : CheckResult(state: .fail, detail: "Not set: " + wrong.joined(separator: ", "))
     }
 
     static func tailscale() -> (CheckResult, String, String) {
         guard let cli = tsCLIs.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            return (CheckResult(state: .fail, detail: "Not installed."), "", "")
+            return (CheckResult(state: .fail, detail: "Not installed"), "", "")
         }
         let daemon = FileManager.default.fileExists(atPath: tsDaemonPlist)
         let variant = daemon ? "starts before login" : "Tailscale app, team must enable Unattended mode"
         let r = sh(cli, ["status", "--json"], timeout: 4)
         guard let data = r.out.data(using: .utf8),
               let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return (CheckResult(state: .fail, detail: "Installed, but not running."), "", "")
+            return (CheckResult(state: .fail, detail: "Installed, not running"), "", "")
         }
         let state = j["BackendState"] as? String ?? "?"
         let me = j["Self"] as? [String: Any]
@@ -256,13 +257,13 @@ enum Probe {
         case "Running" where !ip.isEmpty:
             return (CheckResult(state: .pass, detail: "Online · \(ip) · \(variant)"), ip, name)
         case "NeedsLogin":
-            return (CheckResult(state: .fail, detail: "Installed, waiting for the auth key."), "", "")
+            return (CheckResult(state: .fail, detail: "Installed, waiting for the key"), "", "")
         case "Starting":
-            return (CheckResult(state: .progress, detail: "Connecting…"), ip, name)
+            return (CheckResult(state: .progress, detail: "Connecting"), ip, name)
         case "NeedsMachineAuth":
-            return (CheckResult(state: .fail, detail: "Waiting for the team to approve this Mac."), ip, name)
+            return (CheckResult(state: .fail, detail: "Waiting for the team to approve this Mac"), ip, name)
         default:
-            return (CheckResult(state: .fail, detail: "Not connected (\(state))."), ip, name)
+            return (CheckResult(state: .fail, detail: "Not connected (\(state))"), ip, name)
         }
     }
 }
@@ -283,7 +284,7 @@ struct MachineInfo {
 
 func report(_ p: ProbeResult, _ info: MachineInfo) -> String {
     let done = CheckID.allCases.allSatisfy { p.results[$0]?.state.ok == true }
-    var s = "Mac Studio setup report (\(done ? "ALL DONE" : "NOT DONE"))\n"
+    var s = "Mac Studio setup report (\(done ? "ready" : "not finished"))\n"
     s += "Tailscale IP:   \(p.tsIP.isEmpty ? "-" : p.tsIP)\n"
     s += "Tailscale name: \(p.tsName.isEmpty ? "-" : p.tsName)\n"
     s += "macOS user:     \(info.user) (\(info.fullName))\n"
@@ -298,7 +299,7 @@ func report(_ p: ProbeResult, _ info: MachineInfo) -> String {
     s += "Checklist:\n"
     for id in CheckID.allCases {
         let r = p.results[id] ?? CheckResult()
-        s += "\(r.state.emoji) \(id.title): \(r.detail)\n"
+        s += "\(r.state.label) \(id.title): \(r.detail)\n"
     }
     let f = ISO8601DateFormatter()
     f.timeZone = .current
@@ -314,6 +315,7 @@ final class Model: ObservableObject {
     @Published var notes: [CheckID: String] = [:]
     @Published var authKey: String
     @Published var copied = false
+    @Published var selected: CheckID?
     let hostname: String
     let info = MachineInfo()
     private var probing = false
@@ -417,37 +419,110 @@ final class Model: ObservableObject {
 
 // MARK: - UI
 
-struct CheckRow: View {
+extension CheckState {
+    var color: Color {
+        switch self {
+        case .pass: .green
+        case .warn: .orange
+        case .progress, .fail, .unknown: .secondary
+        }
+    }
+}
+
+extension Model {
+    /// The one step the person should work on: their pick, else the first unfinished one.
+    var activeStep: CheckID? {
+        let open = CheckID.allCases.filter { probe.results[$0].map { !$0.state.ok && $0.state != .unknown } ?? false }
+        if let s = selected, open.contains(s) { return s }
+        return open.first
+    }
+}
+
+struct StatusIcon: View {
+    let state: CheckState
+    let active: Bool
+
+    var body: some View {
+        Group {
+            switch state {
+            case .pass: Image(systemName: "checkmark.circle.fill")
+            case .warn: Image(systemName: "exclamationmark.circle.fill")
+            case .progress: ProgressView().controlSize(.small)
+            case .fail: Image(systemName: active ? "circle.circle" : "circle")
+            case .unknown: Image(systemName: "circle.dotted")
+            }
+        }
+        .font(.system(size: 18))
+        .foregroundStyle(active && state == .fail ? Color.accentColor : state.color)
+        .frame(width: 22, height: 22)
+    }
+}
+
+struct StepRow: View {
     @ObservedObject var model: Model
     let id: CheckID
 
     var body: some View {
         let r = model.probe.results[id] ?? CheckResult()
-        let needsFix = !(r.state == .pass) && r.state != .unknown
-        HStack(alignment: .top, spacing: 12) {
-            Text(r.state.emoji).font(.title2).frame(width: 28)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(id.title).font(.headline)
-                Text(r.detail).foregroundStyle(.secondary).textSelection(.enabled)
-                if needsFix {
-                    Text("👉 " + hint).foregroundStyle(Color.accentColor)
-                        .fixedSize(horizontal: false, vertical: true)
+        let active = model.activeStep == id
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                StatusIcon(state: r.state, active: active)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(id.title)
+                        .font(.system(size: 13, weight: active ? .semibold : .regular))
+                        .foregroundStyle(r.state == .pass ? .secondary : .primary)
+                    Text("Now: \(r.detail)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
-                if id == .tailscale && needsFix && r.state != .progress {
-                    SecureField("tskey-auth-…", text: $model.authKey)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 360)
-                }
-                if let note = model.notes[id] {
-                    Text(note).foregroundStyle(.red).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if !active && !r.state.ok && r.state != .unknown {
+                    Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(.tertiary)
+                        .frame(height: 22)
                 }
             }
-            Spacer(minLength: 8)
-            if needsFix { button }
+            .padding(.vertical, 10)
+            .padding(.horizontal, 14)
+            .contentShape(Rectangle())
+            .onTapGesture { if !r.state.ok { model.selected = id } }
+
+            if active { nextStep(r) }
+            if r.state == .warn && id == .ethernet {
+                Text("Recommended: plug an Ethernet cable from the router into the back of the Mac Studio.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .padding(.leading, 48).padding(.trailing, 14).padding(.bottom, 10)
+            }
         }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 14)
+        .background(active ? Color.accentColor.opacity(0.06) : Color.clear)
+    }
+
+    @ViewBuilder private func nextStep(_ r: CheckResult) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Next step").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            Text(r.state == .progress ? "Nothing to do. Keep the Mac on; this updates by itself." : hint)
+                .font(.system(size: 13))
+                .fixedSize(horizontal: false, vertical: true)
+            if r.state != .progress {
+                HStack(spacing: 8) {
+                    if case .tailscale = id.fix {
+                        SecureField("tskey-auth-…", text: $model.authKey)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 320)
+                    }
+                    actionButton
+                }
+            }
+            if let note = model.notes[id] {
+                Text(note).font(.system(size: 12)).foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.leading, 48)
+        .padding(.trailing, 14)
+        .padding(.bottom, 14)
     }
 
     private var hint: String {
@@ -456,17 +531,21 @@ struct CheckRow: View {
         }
     }
 
-    @ViewBuilder private var button: some View {
+    @ViewBuilder private var actionButton: some View {
         if model.busy == id {
-            ProgressView().controlSize(.small).frame(width: 120)
+            ProgressView().controlSize(.small).padding(.horizontal, 12)
         } else {
             switch id.fix {
             case .settings(let url, let title, _):
                 Button(title) { model.open(id, url: url) }
+                    .buttonStyle(.borderedProminent)
             case .admin(let title, _):
-                Button(title) { model.fixPower() }.disabled(model.busy != nil)
+                Button(title) { model.fixPower() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.busy != nil)
             case .tailscale:
-                Button("Install & Connect") { model.connectTailscale() }
+                Button("Connect") { model.connectTailscale() }
+                    .buttonStyle(.borderedProminent)
                     .disabled(model.busy != nil || model.authKey.trimmed.isEmpty)
             }
         }
@@ -477,57 +556,69 @@ struct ContentView: View {
     @StateObject var model = Model()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Mac Studio Remote Access Setup").font(.title).bold()
-                Text("Fix each ❌ from top to bottom. This window checks again every 2 seconds.")
-                    .foregroundStyle(.secondary)
-            }
-
+        VStack(alignment: .leading, spacing: 20) {
+            header
+            if model.allDone { donePanel }
             VStack(spacing: 0) {
                 ForEach(CheckID.allCases) { id in
-                    CheckRow(model: model, id: id)
-                    if id != CheckID.allCases.last { Divider() }
+                    StepRow(model: model, id: id)
+                    if id != CheckID.allCases.last { Divider().padding(.leading, 48) }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2)))
-
-            if model.allDone {
-                doneBox
-            } else {
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
+            if !model.allDone {
                 HStack {
-                    Text("\(model.passCount) of \(CheckID.allCases.count) done").foregroundStyle(.secondary)
+                    Text("Stuck? Copy the status and send it to the team.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
                     Spacer()
                     Button(model.copied ? "Copied" : "Copy status") { model.copySummary() }
+                        .controlSize(.small)
                 }
             }
         }
         .padding(24)
-        .frame(width: 720)
+        .frame(width: 600)
     }
 
-    private var doneBox: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("✅ All done").font(.title2).bold()
-            Text("Click Copy and send the text to the remote team. Leave the Mac on and connected.")
-            ScrollView {
-                Text(model.summary)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Set up remote access").font(.system(size: 20, weight: .semibold))
+            Text(model.allDone
+                 ? "Everything is ready."
+                 : "Finish each step below. The list checks itself every 2 seconds.")
+                .font(.system(size: 13)).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                ProgressView(value: Double(model.passCount), total: Double(CheckID.allCases.count))
+                Text("\(model.passCount) of \(CheckID.allCases.count)")
+                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
             }
-            .frame(height: 180)
-            .padding(8)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-            Button(model.copied ? "Copied ✓" : "Copy") { model.copySummary() }
-                .keyboardShortcut("c", modifiers: [.command, .shift])
-                .controlSize(.large)
+        }
+    }
+
+    private var donePanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Send this to the team").font(.system(size: 13, weight: .semibold))
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 4) {
+                GridRow {
+                    Text("Tailscale IP").foregroundStyle(.secondary)
+                    Text(model.probe.tsIP).font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
+                }
+                GridRow {
+                    Text("Mac user").foregroundStyle(.secondary)
+                    Text(model.info.user).font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
+                }
+            }
+            .font(.system(size: 13))
+            Button(model.copied ? "Copied" : "Copy report") { model.copySummary() }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            Text("Send your Mac password separately, not in the same message.")
+                .font(.system(size: 12)).foregroundStyle(.secondary)
         }
         .padding(16)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.green.opacity(0.12)))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.green.opacity(0.5)))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.06)))
     }
 }
 
